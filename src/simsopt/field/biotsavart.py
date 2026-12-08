@@ -2,9 +2,59 @@ import numpy as np
 
 import simsoptpp as sopp
 from .magneticfield import MagneticField
+from .coil import Coil, _has_free_dofs
+from .._core.derivative import Derivative
 from .._core.json import GSONDecoder
+from ..geo.curve import RotatedCurve
 
 __all__ = ['BiotSavart']
+
+
+def _coils_vjp(coils, res_gamma, res_gammadash, res_current):
+    r"""
+    Sum of ``coil.vjp(res_gamma[i], res_gammadash[i], [res_current[i]])`` over all coils,
+    accumulated into one :obj:`Derivative` in place.
+
+    The curve vjp is linear in the incoming vector.  Coils whose curves are (chains of)
+    :obj:`RotatedCurve` around a common base curve (symmetry copies) therefore get their
+    vectors rotated back to the base curve's frame and summed, and the base curve's
+    (expensive) chain rule is evaluated once per base curve instead of once per coil.
+    Any coil that is not a plain ``Coil`` with such a curve falls back to ``Coil.vjp``.
+    """
+    total = Derivative({})
+    groups = {}  # id(base curve) -> [base curve, summed v_gamma, summed v_gammadash]
+    free_cache = {}
+    for i, coil in enumerate(coils):
+        v_current = np.asarray([res_current[i]])
+        if type(coil).vjp is not Coil.vjp:
+            total += coil.vjp(res_gamma[i], res_gammadash[i], v_current)
+            continue
+        curve = coil.curve
+        rot = None
+        while type(curve) is RotatedCurve:
+            rot = curve.rotmatT if rot is None else rot @ curve.rotmatT
+            curve = curve.curve
+        total += coil.current.vjp(v_current)
+        key = id(curve)
+        has_free = free_cache.get(key)
+        if has_free is None:
+            has_free = free_cache[key] = (not Coil.skip_fixed_curve_vjp) or _has_free_dofs(coil.curve)
+        if not has_free:
+            continue
+        vg, vgd = res_gamma[i], res_gammadash[i]
+        if rot is not None:
+            vg = vg @ rot
+            vgd = vgd @ rot
+        g = groups.get(key)
+        if g is None:
+            groups[key] = [curve, vg.copy(), vgd.copy()]
+        else:
+            g[1] += vg
+            g[2] += vgd
+    for curve, vg, vgd in groups.values():
+        total += curve.dgamma_by_dcoeff_vjp(vg)
+        total += curve.dgammadash_by_dcoeff_vjp(vgd)
+    return total
 
 
 class BiotSavart(sopp.BiotSavart, MagneticField):
@@ -85,8 +135,8 @@ class BiotSavart(sopp.BiotSavart, MagneticField):
         res_grad_current = [np.sum(vgrad * d2B_by_dXdcoilcurrents[i]) for i in range(len(d2B_by_dXdcoilcurrents))]
 
         res = (
-            sum([coils[i].vjp(res_gamma[i], res_gammadash[i], np.asarray([res_current[i]])) for i in range(len(coils))]),
-            sum([coils[i].vjp(res_grad_gamma[i], res_grad_gammadash[i], np.asarray([res_grad_current[i]])) for i in range(len(coils))])
+            _coils_vjp(coils, res_gamma, res_gammadash, res_current),
+            _coils_vjp(coils, res_grad_gamma, res_grad_gammadash, res_grad_current)
         )
 
         return res
@@ -116,7 +166,7 @@ class BiotSavart(sopp.BiotSavart, MagneticField):
                                    res_gamma, res_gammadash, [], [], [])
         dB_by_dcoilcurrents = self.dB_by_dcoilcurrents()
         res_current = [np.sum(v * dB_by_dcoilcurrents[i]) for i in range(len(dB_by_dcoilcurrents))]
-        return sum([coils[i].vjp(res_gamma[i], res_gammadash[i], np.asarray([res_current[i]])) for i in range(len(coils))])
+        return _coils_vjp(coils, res_gamma, res_gammadash, res_current)
 
     def dA_by_dcoilcurrents(self, compute_derivatives=0):
         points = self.get_points_cart_ref()
@@ -176,8 +226,8 @@ class BiotSavart(sopp.BiotSavart, MagneticField):
         res_grad_current = [np.sum(vgrad * d2A_by_dXdcoilcurrents[i]) for i in range(len(d2A_by_dXdcoilcurrents))]
 
         res = (
-            sum([coils[i].vjp(res_gamma[i], res_gammadash[i], np.asarray([res_current[i]])) for i in range(len(coils))]),
-            sum([coils[i].vjp(res_grad_gamma[i], res_grad_gammadash[i], np.asarray([res_grad_current[i]])) for i in range(len(coils))])
+            _coils_vjp(coils, res_gamma, res_gammadash, res_current),
+            _coils_vjp(coils, res_grad_gamma, res_grad_gammadash, res_grad_current)
         )
 
         return res
@@ -207,7 +257,7 @@ class BiotSavart(sopp.BiotSavart, MagneticField):
                                                     res_gamma, res_gammadash, [], [], [])
         dA_by_dcoilcurrents = self.dA_by_dcoilcurrents()
         res_current = [np.sum(v * dA_by_dcoilcurrents[i]) for i in range(len(dA_by_dcoilcurrents))]
-        return sum([coils[i].vjp(res_gamma[i], res_gammadash[i], np.asarray([res_current[i]])) for i in range(len(coils))])
+        return _coils_vjp(coils, res_gamma, res_gammadash, res_current)
 
     def as_dict(self, serial_objs_dict) -> dict:
         d = super().as_dict(serial_objs_dict=serial_objs_dict)
